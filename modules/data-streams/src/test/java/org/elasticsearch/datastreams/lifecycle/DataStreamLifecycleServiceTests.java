@@ -15,12 +15,17 @@ import org.elasticsearch.action.admin.cluster.snapshots.delete.DeleteSnapshotReq
 import org.elasticsearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.elasticsearch.action.admin.indices.delete.TransportDeleteIndexAction;
 import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest;
+import org.elasticsearch.action.admin.indices.readonly.AddIndexBlockRequest;
 import org.elasticsearch.action.admin.indices.rollover.MaxAgeCondition;
 import org.elasticsearch.action.admin.indices.rollover.RolloverConditions;
 import org.elasticsearch.action.admin.indices.rollover.RolloverConfiguration;
 import org.elasticsearch.action.admin.indices.rollover.RolloverInfo;
 import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.elasticsearch.action.admin.indices.stats.CommonStats;
+import org.elasticsearch.action.admin.indices.stats.IndicesStatsRequest;
+import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
+import org.elasticsearch.action.admin.indices.stats.ShardStats;
 import org.elasticsearch.action.support.DefaultShardOperationFailedException;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
@@ -37,9 +42,13 @@ import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexGraveyard;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.routing.allocation.AllocationService;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
@@ -47,6 +56,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.datastreams.lifecycle.health.DataStreamLifecycleHealthInfoPublisher;
 import org.elasticsearch.dlm.DataStreamLifecycleErrorStore;
 import org.elasticsearch.index.Index;
@@ -56,7 +66,9 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.MergePolicyConfig;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.repositories.RepositoriesService;
+import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.snapshots.SearchableSnapshotsSettings;
 import org.elasticsearch.test.EqualsHashCodeTestUtils;
 import org.elasticsearch.transport.TransportRequest;
@@ -90,7 +102,9 @@ import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.ONE_HUNDRED_MB;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.TARGET_MERGE_FACTOR_VALUE;
+import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.TSDB_TARGET_MERGE_FACTOR_VALUE;
+import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.allPrimariesIdle;
 import static org.elasticsearch.index.IndexModule.INDEX_STORE_TYPE_SETTING;
 import static org.elasticsearch.snapshots.SearchableSnapshotsSettings.SEARCHABLE_SNAPSHOT_STORE_TYPE;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
@@ -106,6 +120,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceTestCase {
 
@@ -338,34 +353,11 @@ public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceT
         clusterState = ClusterState.builder(clusterState).putProjectMetadata(builder).build();
 
         dataStreamLifecycleService.run(clusterState);
-        // There should be two client requests: one rollover, and one to update the merge policy settings. N.B. The merge policy settings
-        // will always be updated before the force merge is done, see testMergePolicySettingsAreConfiguredBeforeForcemerge.
         assertThat(clientSeenRequests.size(), is(2));
         assertThat(clientSeenRequests.get(0), instanceOf(RolloverRequest.class));
-        TransportRequest updateSettingsRequest = clientSeenRequests.get(1);
-        assertThat(updateSettingsRequest, instanceOf(UpdateSettingsRequest.class));
-        // Only the first generation index should be eligible for merging. The other have end dates in the future.
-        assertThat(
-            ((UpdateSettingsRequest) updateSettingsRequest).indices(),
-            arrayContaining(dataStream.getIndices().getFirst().getName())
-        );
-        assertThat(
-            ((UpdateSettingsRequest) updateSettingsRequest).settings().keySet(),
-            containsInAnyOrder(
-                MergePolicyConfig.INDEX_MERGE_POLICY_FLOOR_SEGMENT_SETTING.getKey(),
-                MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey()
-            )
-        );
-        assertThat(
-            ((UpdateSettingsRequest) updateSettingsRequest).settings()
-                .getAsBytesSize(MergePolicyConfig.INDEX_MERGE_POLICY_FLOOR_SEGMENT_SETTING.getKey(), ByteSizeValue.MINUS_ONE),
-            is(FIVE_HUNDRED_TWELVE_MB)
-        );
-        assertThat(
-            ((UpdateSettingsRequest) updateSettingsRequest).settings()
-                .getAsInt(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), -1),
-            is(TSDB_TARGET_MERGE_FACTOR_VALUE)
-        );
+        // Only the first generation is past end_time and eligible for an idle check.
+        var request = asInstanceOf(IndicesStatsRequest.class, clientSeenRequests.get(1));
+        assertThat(request.indices(), arrayContaining(dataStream.getIndices().getFirst().getName()));
     }
 
     public void testRetentionSkippedWhilstDownsamplingInProgress() {
@@ -957,20 +949,17 @@ public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceT
         };
         final var projectId = randomProjectIdOrDefault();
         String targetIndex = randomAlphaOfLength(20);
-        DataStreamLifecycleService.UpdateForceMergeCompleteTask task = new DataStreamLifecycleService.UpdateForceMergeCompleteTask(
-            listener,
-            projectId,
-            targetIndex,
-            threadPool
-        );
         {
+            ClusterState clusterState = createClusterState(projectId, targetIndex, null);
+            var index = clusterState.metadata().getProject(projectId).index(targetIndex).getIndex();
+            var task = DataStreamLifecycleService.UpdateForceMergeMetadataTask.completion(listener, projectId, index, threadPool);
             Exception exception = new RuntimeException("task failed");
             task.onFailure(exception);
             assertThat(failureCount.get(), equalTo(1));
             assertThat(onResponseCount.get(), equalTo(0));
             assertThat(failure.get(), equalTo(exception));
-            ClusterState clusterState = createClusterState(projectId, targetIndex, null);
             ClusterState newClusterState = task.execute(clusterState);
+            assertSame(newClusterState, task.execute(newClusterState));
             IndexMetadata indexMetadata = newClusterState.metadata().getProject(projectId).index(targetIndex);
             assertThat(indexMetadata, notNullValue());
             Map<String, String> dataStreamLifecycleMetadata = indexMetadata.getCustomData(LIFECYCLE_CUSTOM_INDEX_METADATA_KEY);
@@ -995,6 +984,8 @@ public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceT
                 preExistingDataStreamLifecycleCustomMetadataValue
             );
             ClusterState clusterState = createClusterState(projectId, targetIndex, preExistingDataStreamLifecycleCustomMetadata);
+            var index = clusterState.metadata().getProject(projectId).index(targetIndex).getIndex();
+            var task = DataStreamLifecycleService.UpdateForceMergeMetadataTask.completion(listener, projectId, index, threadPool);
             ClusterState newClusterState = task.execute(clusterState);
             IndexMetadata indexMetadata = newClusterState.metadata().getProject(projectId).index(targetIndex);
             Map<String, String> dataStreamLifecycleMetadata = indexMetadata.getCustomData(LIFECYCLE_CUSTOM_INDEX_METADATA_KEY);
@@ -1165,104 +1156,224 @@ public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceT
         assertThat(((ForceMergeRequest) clientSeenRequests.get(3)).indices().length, is(1));
     }
 
-    public void testMergePolicySettingsAreConfiguredBeforeForcemergeForTsdb() throws Exception {
-        Instant currentTime = Instant.ofEpochMilli(now).truncatedTo(ChronoUnit.MILLIS);
-        Instant start1 = currentTime.minus(8, ChronoUnit.HOURS);
-        Instant end1 = currentTime.minus(6, ChronoUnit.HOURS);
-        Instant start2 = currentTime.minus(6, ChronoUnit.HOURS);
-        Instant end2 = currentTime.minus(4, ChronoUnit.HOURS);
-        Instant start3 = currentTime.minus(4, ChronoUnit.HOURS);
-        Instant end3 = currentTime.minus(2, ChronoUnit.HOURS);
+    public void testInvalidTimeSeriesFloorRejectedBeforePolicyPublication() {
+        var floor = DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING;
+        expectThrows(IllegalArgumentException.class, () -> floor.get(Settings.builder().put(floor.getKey(), "0b").build()));
+        assertEquals(ByteSizeValue.ofBytes(1), floor.get(Settings.builder().put(floor.getKey(), "1b").build()));
+    }
 
-        final var projectId = randomProjectIdOrDefault();
-        String dataStreamName = "logs_my-app_prod";
-        var clusterState = DataStreamTestHelper.getClusterStateWithDataStream(
-            projectId,
-            dataStreamName,
-            List.of(Tuple.tuple(start1, end1), Tuple.tuple(start2, end2), Tuple.tuple(start3, end3))
+    /** Serverless uses the default delay but does not expose the setting. */
+    public void testTimeSeriesTailMergeDelaySetting() throws Exception {
+        var stateless = Settings.builder().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
+        try (var stack = new DataStreamsPlugin(Settings.EMPTY); var serverless = new DataStreamsPlugin(stateless)) {
+            assertTrue(stack.getSettings().contains(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE));
+            assertFalse(serverless.getSettings().contains(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE));
+            assertEquals(TimeValue.timeValueMinutes(10), TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.get(Settings.EMPTY));
+            assertEquals(TimeValue.timeValueMinutes(10), TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.get(stateless));
+        }
+    }
+
+    public void testAllPrimariesIdle() {
+        var metadata = IndexMetadata.builder("metrics").settings(indexSettings(IndexVersion.current(), 2, 1)).build();
+        var index = metadata.getIndex();
+        var delay = TimeValue.timeValueMinutes(10);
+        var first = shardStats(index, 0, true, delay.millis());
+        var second = shardStats(index, 1, true, delay.millis());
+        var replica = shardStats(index, 1, false, 0);
+        var recent = shardStats(index, 1, true, delay.millis() - 1);
+        var stale = shardStats(new Index(index.getName(), "old-uuid"), 1, true, delay.millis());
+
+        assertFalse(allPrimariesIdle(metadata, new ShardStats[] { first, replica }, delay));
+        assertFalse(allPrimariesIdle(metadata, new ShardStats[] { first, first }, delay));
+        assertFalse(allPrimariesIdle(metadata, new ShardStats[] { first, stale }, delay));
+        assertFalse(allPrimariesIdle(metadata, new ShardStats[] { first, recent }, delay));
+        assertTrue(allPrimariesIdle(metadata, new ShardStats[] { first, second, replica }, delay));
+    }
+
+    /** Backfills can arrive both before the merge policy is updated and before the subsequent tail merge. */
+    @SuppressWarnings("unchecked")
+    public void testTimeSeriesTailMergeWaitsForLastWrite() throws Exception {
+        var projectId = randomProjectIdOrDefault();
+        var builder = ProjectMetadata.builder(projectId);
+        var stream = createTimeSeriesDataStream(
+            builder,
+            "metrics",
+            settings(IndexVersion.current()),
+            DataStreamLifecycle.DEFAULT_DATA_LIFECYCLE
         );
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(clusterState.metadata().getProject(projectId));
-        DataStream dataStream = builder.dataStream(dataStreamName);
-        // Set the lifecycle with infinite retention so no indices are deleted
+        var index = stream.getIndices().getFirst();
+        var completed = stream.getIndices().get(1);
         builder.put(
-            dataStream.copy()
-                .setName(dataStreamName)
-                .setGeneration(dataStream.getGeneration() + 1)
-                .setLifecycle(DataStreamLifecycle.dataLifecycleBuilder().dataRetention(TimeValue.MAX_VALUE).build())
-                .build()
+            IndexMetadata.builder(builder.get(completed.getName()))
+                .putCustom(LIFECYCLE_CUSTOM_INDEX_METADATA_KEY, Map.of(FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY, Long.toString(now)))
         );
-        clusterState = ClusterState.builder(clusterState).putProjectMetadata(builder).build();
-
-        String nodeId = "localNode";
-        DiscoveryNodes.Builder nodesBuilder = buildNodes(nodeId);
-        nodesBuilder.masterNodeId(nodeId);
-        clusterState = ClusterState.builder(clusterState).nodes(nodesBuilder).build();
-        setState(clusterService, clusterState);
-        dataStream = clusterService.state().metadata().getProject(projectId).dataStreams().get(dataStreamName);
+        var nodes = buildNodes("localNode").masterNodeId("localNode");
+        dataStreamLifecycleService.init();
+        setState(clusterService, ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(builder).nodes(nodes).build());
+        // The response constructor is package-private. Supply real shard stats for each lifecycle poll.
+        var stats = mock(IndicesStatsResponse.class);
+        ShardStats[] busy = { shardStats(index, 0, true, 0) };
+        ShardStats[] idle = { shardStats(index, 0, true, TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.get(Settings.EMPTY).millis()) };
+        when(stats.getShards()).thenReturn(busy, idle, busy, idle);
+        clientDelegate = (action, request, listener) -> {
+            if (request instanceof IndicesStatsRequest statsRequest) {
+                assertThat(statsRequest.indices(), arrayContaining(index.getName()));
+                assertEquals(0, statsRequest.flags().getFlags().length);
+                listener.onResponse(stats);
+            }
+        };
 
         dataStreamLifecycleService.run(clusterService.state());
+        assertEquals(0, dataStreamLifecycleService.clusterStateChangesDeduplicator.size());
+        assertNull(TailMergeSettings.from(clusterService.state().metadata().getProject(projectId).index(index)));
 
-        // 3 backing indices: one gets rolled over, the other two need TSDB-specific merge policy configured
-        assertBusy(() -> assertThat(clientSeenRequests.size(), is(3)), 30, TimeUnit.SECONDS);
-        assertThat(clientSeenRequests.get(0), instanceOf(RolloverRequest.class));
-        assertThat(((RolloverRequest) clientSeenRequests.get(0)).getRolloverTarget(), is(dataStreamName));
-        List<UpdateSettingsRequest> updateSettingsRequests = clientSeenRequests.subList(1, 3)
-            .stream()
-            .map(transportRequest -> (UpdateSettingsRequest) transportRequest)
-            .toList();
-        assertThat(updateSettingsRequests.get(0).indices()[0], is(dataStream.getIndices().get(0).getName()));
-        assertThat(updateSettingsRequests.get(1).indices()[0], is(dataStream.getIndices().get(1).getName()));
+        dataStreamLifecycleService.run(clusterService.state());
+        assertBusy(() -> assertEquals(0, dataStreamLifecycleService.clusterStateChangesDeduplicator.size()));
+        assertEquals(
+            new TailMergeSettings(TSDB_TARGET_MERGE_FACTOR_VALUE, FIVE_HUNDRED_TWELVE_MB),
+            TailMergeSettings.from(clusterService.state().metadata().getProject(projectId).index(index))
+        );
+        assertThat(requestsOfType(UpdateSettingsRequest.class), empty());
 
-        for (UpdateSettingsRequest settingsRequest : updateSettingsRequests) {
+        dataStreamLifecycleService.run(clusterService.state());
+        assertThat(requestsOfType(ForceMergeRequest.class), empty());
+        dataStreamLifecycleService.run(clusterService.state());
+        // A pending merge deduplicates the idle check too.
+        dataStreamLifecycleService.run(clusterService.state());
+        assertThat(requestsOfType(ForceMergeRequest.class), hasSize(1));
+        assertThat(requestsOfType(IndicesStatsRequest.class), hasSize(4));
+    }
+
+    private static ShardStats shardStats(Index index, int id, boolean primary, long writeIdleMillis) {
+        var routing = TestShardRouting.newShardRouting(
+            new ShardId(index, id),
+            primary ? "primary" : "replica",
+            primary,
+            ShardRoutingState.STARTED
+        );
+        return new ShardStats(routing, new CommonStats(), null, null, null, "/data", "/data", false, false, 0, writeIdleMillis);
+    }
+
+    /** The minimum lifecycle also observes the delay, but other index modes never need a stats request. */
+    public void testTimeSeriesTailMergeDelayCanBeDisabled() throws Exception {
+        var builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        var stream = createTimeSeriesDataStream(builder, "metrics", settings(IndexVersion.current()), null);
+        var logs = settings(IndexVersion.current()).put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB));
+        builder.put(createDataStream(builder, "logs", 2, logs, DataStreamLifecycle.DEFAULT_DATA_LIFECYCLE, now));
+        var nodes = buildNodes("localNode").masterNodeId("localNode");
+        var state = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(builder).nodes(nodes).build();
+        setState(clusterService, state);
+        clientDelegate = (action, request, listener) -> {
+            if (request instanceof IndicesStatsRequest) {
+                listener.onFailure(new ElasticsearchException("stats unavailable"));
+            }
+        };
+        try (var service = createDataStreamLifecycleService(Settings.EMPTY, true, null, null)) {
+            service.init();
+            service.run(state);
+            assertThat(requestsOfType(IndicesStatsRequest.class), hasSize(2));
+            assertThat(service.getErrorStore().getAllIndices(builder.getId()), hasSize(2));
+            // Only the non-TSDS backing index proceeds without a successful idle check.
+            assertThat(requestsOfType(UpdateSettingsRequest.class), hasSize(1));
+            var settings = Settings.builder().put(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.getKey(), TimeValue.ZERO).build();
+            setState(clusterService, ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).persistentSettings(settings)));
+            service.run(clusterService.state());
+            assertThat(requestsOfType(IndicesStatsRequest.class), hasSize(2));
+            assertThat(requestsOfType(UpdateSettingsRequest.class), hasSize(1));
+            assertBusy(() -> assertEquals(0, service.clusterStateChangesDeduplicator.size()));
+            assertThat(requestsOfType(ForceMergeRequest.class), empty());
+            var project = clusterService.state().metadata().getProject(builder.getId());
+            for (Index index : stream.getIndices().subList(0, 2)) {
+                assertNotNull(TailMergeSettings.from(project.index(index)));
+                assertEquals(state.metadata().getProject(builder.getId()).index(index).getSettings(), project.index(index).getSettings());
+            }
+
+            service.run(clusterService.state());
+            assertThat(requestsOfType(IndicesStatsRequest.class), hasSize(2));
             assertThat(
-                settingsRequest.settings()
-                    .getAsBytesSize(MergePolicyConfig.INDEX_MERGE_POLICY_FLOOR_SEGMENT_SETTING.getKey(), ByteSizeValue.MINUS_ONE),
-                is(FIVE_HUNDRED_TWELVE_MB)
-            );
-            assertThat(
-                settingsRequest.settings().getAsInt(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), -1),
-                is(TSDB_TARGET_MERGE_FACTOR_VALUE)
+                requestsOfType(ForceMergeRequest.class).stream().map(request -> request.indices()[0]).toList(),
+                containsInAnyOrder(stream.getIndices().get(0).getName(), stream.getIndices().get(1).getName())
             );
         }
+    }
 
-        // No changes, so running should not create any more requests
-        dataStreamLifecycleService.run(clusterService.state());
-        assertThat(clientSeenRequests.size(), is(3));
-
-        // Add a new TSDB backing index that already has the TSDB-specific merge policy applied.
-        // The service should issue a force-merge request to trigger the tail merge rather than
-        // another update-settings request.
-        int numBackingIndices = dataStream.getIndices().size();
-        IndexMetadata.Builder indexMetaBuilder = IndexMetadata.builder(
-            DataStream.getDefaultBackingIndexName(dataStreamName, numBackingIndices + 1)
-        )
-            .settings(
-                settings(IndexVersion.current()).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
-                    .put("index.routing_path", "uid")
-                    .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), start3.toString())
-                    .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), end3.toString())
-                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_FLOOR_SEGMENT_SETTING.getKey(), FIVE_HUNDRED_TWELVE_MB)
-                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), TSDB_TARGET_MERGE_FACTOR_VALUE)
-            )
-            .numberOfShards(1)
-            .numberOfReplicas(1)
-            .creationDate(now - 3000L);
-        MaxAgeCondition rolloverCondition = new MaxAgeCondition(TimeValue.timeValueMillis(now - 2000L));
-        indexMetaBuilder.putRolloverInfo(new RolloverInfo(dataStreamName, List.of(rolloverCondition), now - 2000L));
-        IndexMetadata newIndexMetadata = indexMetaBuilder.build();
-        builder = ProjectMetadata.builder(clusterService.state().metadata().getProject(projectId)).put(newIndexMetadata, true);
-        clusterState = ClusterState.builder(clusterService.state()).putProjectMetadata(builder).build();
-        setState(clusterService, clusterState);
-        DataStream modifiedDataStream = dataStream.addBackingIndex(
-            clusterService.state().metadata().getProject(projectId),
-            newIndexMetadata.getIndex()
+    /** A long idle requirement must not hold up operations that have their own configured ages. */
+    public void testTimeSeriesTailMergeDelayDoesNotBlockOtherActions() throws Exception {
+        var builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        var round = new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueHours(1), new DateHistogramInterval("5m"));
+        var lifecycle = DataStreamLifecycle.dataLifecycleBuilder()
+            .downsamplingRounds(List.of(round))
+            .dataRetention(TimeValue.timeValueHours(3))
+            .build();
+        createTimeSeriesDataStream(builder, "metrics", settings(IndexVersion.current()), lifecycle);
+        var frozenStream = createTimeSeriesDataStream(
+            builder,
+            "metrics-frozen",
+            settings(IndexVersion.current()),
+            DataStreamLifecycle.dataLifecycleBuilder().frozenAfter(TimeValue.timeValueHours(1)).build()
         );
-        builder = ProjectMetadata.builder(clusterService.state().metadata().getProject(projectId)).put(modifiedDataStream);
-        clusterState = ClusterState.builder(clusterService.state()).putProjectMetadata(builder).build();
-        setState(clusterService, clusterState);
-        dataStreamLifecycleService.run(clusterService.state());
-        assertBusy(() -> assertThat(clientSeenRequests.size(), is(4)));
-        assertThat(((ForceMergeRequest) clientSeenRequests.get(3)).indices().length, is(1));
+        var nodes = buildNodes("localNode").masterNodeId("localNode");
+        setState(clusterService, ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(builder).nodes(nodes).build());
+        var settings = Settings.builder()
+            .put(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.getKey(), "1d")
+            .put(RepositoriesService.DEFAULT_REPOSITORY_SETTING.getKey(), "repo")
+            .build();
+        try (var service = createDataStreamLifecycleService(settings, true, null, null)) {
+            service.run(clusterService.state());
+            assertThat(requestsOfType(IndicesStatsRequest.class), empty());
+            assertThat(requestsOfType(DeleteIndexRequest.class), hasSize(1));
+            assertThat(requestsOfType(AddIndexBlockRequest.class), hasSize(1));
+            assertBusy(() -> {
+                var project = clusterService.state().metadata().getProject(builder.getId());
+                assertTrue(DataStreamLifecycleService.indexMarkedForFrozen(project.index(frozenStream.getIndices().getFirst())));
+            });
+        }
+    }
+
+    /** Without a repository the frozen transition cannot start, so it must not prevent tail merging. */
+    public void testTimeSeriesTailMergePastFrozenAfterWithoutRepository() {
+        var builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        var stream = createTimeSeriesDataStream(
+            builder,
+            "metrics",
+            settings(IndexVersion.current()),
+            DataStreamLifecycle.dataLifecycleBuilder().frozenAfter(TimeValue.timeValueHours(1)).build()
+        );
+        dataStreamLifecycleService.run(ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(builder).build());
+        assertThat(
+            requestsOfType(IndicesStatsRequest.class).stream().map(request -> request.indices()[0]).toList(),
+            containsInAnyOrder(stream.getIndices().get(0).getName(), stream.getIndices().get(1).getName())
+        );
+    }
+
+    /** An already completed downsampling round must not prevent the new backing index from being tail merged. */
+    public void testTimeSeriesTailMergeAfterDownsampling() {
+        var builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        var round = new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueHours(1), new DateHistogramInterval("5m"));
+        var lifecycle = DataStreamLifecycle.dataLifecycleBuilder().downsamplingRounds(List.of(round)).build();
+        var stream = createTimeSeriesDataStream(builder, "metrics", settings(IndexVersion.current()), lifecycle);
+        var source = stream.getIndices().getFirst();
+        var downsampled = IndexMetadata.builder("downsample-5m-" + source.getName())
+            .settings(
+                Settings.builder()
+                    .put(builder.getSafe(source).getSettings())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, source.getName())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY, source.getUUID())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_STATUS_KEY, SUCCESS)
+            )
+            .build();
+        builder.put(downsampled, false);
+        builder.put(stream.replaceBackingIndex(source, downsampled.getIndex()));
+        builder.remove(source.getName());
+        var state = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(builder).build();
+        var settings = Settings.builder().put(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.getKey(), "1h").build();
+        try (var service = createDataStreamLifecycleService(settings, true, null, null)) {
+            service.run(state);
+            var requests = requestsOfType(IndicesStatsRequest.class);
+            assertThat(requests, hasSize(1));
+            assertThat(requests.getFirst().indices(), arrayContaining(downsampled.getIndex().getName()));
+            assertThat(requestsOfType(AddIndexBlockRequest.class), hasSize(1));
+        }
     }
 
     public void testWithTinyRetentions() {
@@ -2231,10 +2342,10 @@ public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceT
         assertThat(rolloverRequests.getFirst().getRolloverTarget(), is(dataStreamName));
         // the default lifecycle has no retention, so nothing is deleted
         assertThat(requestsOfType(DeleteIndexRequest.class), empty());
-        // the non-write indices are past their time bounds, so they are prepared for force merge by configuring their merge policy
-        List<UpdateSettingsRequest> updateSettingsRequests = requestsOfType(UpdateSettingsRequest.class);
+        // The non-write indices are past their time bounds, so DLM checks their idle time before updating their merge policy.
+        List<IndicesStatsRequest> statsRequests = requestsOfType(IndicesStatsRequest.class);
         assertThat(
-            updateSettingsRequests.stream().flatMap(request -> Arrays.stream(request.indices())).toList(),
+            statsRequests.stream().flatMap(request -> Arrays.stream(request.indices())).toList(),
             containsInAnyOrder(dataStream.getIndices().get(0).getName(), dataStream.getIndices().get(1).getName())
         );
     }

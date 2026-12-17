@@ -103,6 +103,8 @@ public abstract class DataStreamLifecycleServiceTestCase extends ESTestCase {
         builtInClusterSettings.add(DATA_STREAM_MERGE_POLICY_TARGET_FACTOR_SETTING);
         builtInClusterSettings.add(DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING);
         builtInClusterSettings.add(DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING);
+        builtInClusterSettings.add(DataStreamLifecycleService.TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE);
+        builtInClusterSettings.add(DataStreamLifecycleService.DATA_STREAM_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_SETTING);
         ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, builtInClusterSettings);
         clusterService = createClusterService(threadPool, clusterSettings);
 

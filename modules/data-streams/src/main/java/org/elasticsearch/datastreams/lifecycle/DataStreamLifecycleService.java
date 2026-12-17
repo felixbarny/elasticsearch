@@ -30,9 +30,13 @@ import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.admin.indices.rollover.RolloverResponse;
 import org.elasticsearch.action.admin.indices.settings.put.TransportUpdateSettingsAction;
 import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.elasticsearch.action.admin.indices.stats.IndicesStatsRequest;
+import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
+import org.elasticsearch.action.admin.indices.stats.ShardStats;
 import org.elasticsearch.action.datastreams.lifecycle.ErrorEntry;
 import org.elasticsearch.action.downsample.DownsampleAction;
 import org.elasticsearch.action.downsample.DownsampleConfig;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.DefaultShardOperationFailedException;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
@@ -67,6 +71,7 @@ import org.elasticsearch.common.scheduler.TimeValueSchedule;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -81,6 +86,7 @@ import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.repositories.RepositoriesService;
@@ -95,6 +101,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -104,8 +111,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.metadata.DataStream.DatastreamIndexTypes.BACKING_INDICES;
@@ -164,6 +173,17 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
     public static final Setting<ByteSizeValue> DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING = Setting.byteSizeSetting(
         "data_streams.lifecycle.target.merge.policy.time_series_floor_segment",
         FIVE_HUNDRED_TWELVE_MB,
+        // The idle policy is installed directly from metadata. Reject invalid Lucene floors before publication.
+        ByteSizeValue.ofBytes(1),
+        ByteSizeValue.ofBytes(Long.MAX_VALUE),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<TimeValue> TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE = Setting.timeSetting(
+        "data_streams.lifecycle.tail_merge.time_series_delay_after_last_write",
+        TimeValue.timeValueMinutes(10),
+        TimeValue.ZERO,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -215,7 +235,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
     private volatile RolloverConfiguration rolloverConfiguration;
     private SchedulerEngine.Job scheduledJob;
     private final SetOnce<SchedulerEngine> scheduler = new SetOnce<>();
-    private final MasterServiceTaskQueue<UpdateForceMergeCompleteTask> forceMergeClusterStateUpdateTaskQueue;
+    private final MasterServiceTaskQueue<UpdateForceMergeMetadataTask> forceMergeClusterStateUpdateTaskQueue;
     private final MasterServiceTaskQueue<DeleteSourceAndAddDownsampleToDS> swapSourceWithDownsampleIndexQueue;
     private final MasterServiceTaskQueue<MarkIndexForDlmForceMergeTask> markIndexForDlmForceMergeQueue;
     private final MasterServiceTaskQueue<MarkIndicesForFrozenTask> markIndicesForFrozenQueue;
@@ -223,6 +243,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
     private volatile int targetMergePolicyFactor;
     private volatile ByteSizeValue tsdbTargetMergePolicyFloorSegment;
     private volatile int tsdbTargetMergePolicyFactor;
+    private volatile TimeValue tsdbTailMergeDelay;
     private volatile int maxDownsamplingIndicesInProgress;
     /**
      * The number of retries for a particular index and error after which DSL will emmit a signal (e.g. log statement)
@@ -237,15 +258,15 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
     private volatile Long lastRunDuration = null;
     private volatile Long timeBetweenStarts = null;
 
-    private static final SimpleBatchedExecutor<UpdateForceMergeCompleteTask, Void> FORCE_MERGE_STATE_UPDATE_TASK_EXECUTOR =
+    private static final SimpleBatchedExecutor<UpdateForceMergeMetadataTask, Void> FORCE_MERGE_STATE_UPDATE_TASK_EXECUTOR =
         new SimpleBatchedExecutor<>() {
             @Override
-            public Tuple<ClusterState, Void> executeTask(UpdateForceMergeCompleteTask task, ClusterState clusterState) throws Exception {
+            public Tuple<ClusterState, Void> executeTask(UpdateForceMergeMetadataTask task, ClusterState clusterState) {
                 return Tuple.tuple(task.execute(clusterState), null);
             }
 
             @Override
-            public void taskSucceeded(UpdateForceMergeCompleteTask task, Void unused) {
+            public void taskSucceeded(UpdateForceMergeMetadataTask task, Void unused) {
                 logger.trace("Updated cluster state for force merge of index [{}]", task.targetIndex);
                 task.listener.onResponse(null);
             }
@@ -281,6 +302,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         this.targetMergePolicyFactor = DATA_STREAM_MERGE_POLICY_TARGET_FACTOR_SETTING.get(settings);
         this.tsdbTargetMergePolicyFloorSegment = DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING.get(settings);
         this.tsdbTargetMergePolicyFactor = DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING.get(settings);
+        this.tsdbTailMergeDelay = TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.get(settings);
         this.maxDownsamplingIndicesInProgress = DATA_STREAM_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_SETTING.get(settings);
         this.signallingErrorRetryInterval = DataStreamLifecycleErrorStore.DATA_STREAM_SIGNALLING_ERROR_RETRY_INTERVAL_SETTING.get(settings);
         this.rolloverConfiguration = clusterService.getClusterSettings()
@@ -326,6 +348,9 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
             .addSettingsUpdateConsumer(DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING, this::updateTsdbMergePolicyFactor);
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING, this::updateTsdbMergePolicyFloorSegment);
+        // Serverless uses the default delay without registering a configurable cluster setting.
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE, delay -> tsdbTailMergeDelay = delay);
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(
                 DATA_STREAM_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_SETTING,
@@ -529,6 +554,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 indicesToExcludeForRemainingRun.addAll(
                     maybeExecuteForceMerge(
                         project,
+                        dataStream,
                         getTargetIndicesIncludingDefaults(
                             dataStream,
                             indicesToExcludeForRemainingRun,
@@ -1402,12 +1428,49 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         return indicesToBeRemoved;
     }
 
+    /**
+     * Install the idle policy on each data node, including on shard recovery. Rebuild it on metadata changes
+     * so that it inherits changes to other index merge settings without mutating the normal indexing policy.
+     */
+    public void watchTailMergeSettings(IndexService indexService) {
+        var indexSettings = indexService.getIndexSettings();
+        Consumer<IndexMetadata> apply = new Consumer<>() {
+            private long settingsVersion = -1;
+            private Map<String, String> lifecycle;
+
+            @Override
+            public void accept(IndexMetadata metadata) {
+                var current = metadata.getCustomData(LIFECYCLE_CUSTOM_INDEX_METADATA_KEY);
+                if (settingsVersion == metadata.getSettingsVersion() && Objects.equals(lifecycle, current)) {
+                    return;
+                }
+                var tail = TailMergeSettings.from(metadata);
+                if (tail == null || IndexMetadata.LIFECYCLE_SKIP_SETTING.get(metadata.getSettings())) {
+                    indexSettings.clearTailMerging();
+                } else {
+                    indexSettings.configureTailMerging(
+                        tail.factor(),
+                        tail.floor(),
+                        () -> tsdbTailMergeDelay,
+                        isForceMergeComplete(metadata)
+                    );
+                }
+                settingsVersion = metadata.getSettingsVersion();
+                lifecycle = current;
+            }
+        };
+        apply.accept(indexService.getMetadata());
+        indexService.addMetadataListener(apply);
+    }
+
     /*
      * This method force merges the given indices in the datastream. It writes a timestamp in the cluster state upon completion of the
      * force merge.
      */
-    private Set<Index> maybeExecuteForceMerge(ProjectMetadata project, List<Index> indices) {
+    private Set<Index> maybeExecuteForceMerge(ProjectMetadata project, DataStream dataStream, List<Index> indices) {
         Set<Index> affectedIndices = new HashSet<>();
+        final TimeValue delay = tsdbTailMergeDelay;
+        var pastFrozenAfter = CachedSupplier.wrap(() -> indicesPastFrozenAfter(project, dataStream, nowSupplier));
         for (Index index : indices) {
             IndexMetadata backingIndex = project.index(index);
             assert backingIndex != null : "the data stream backing indices must exist";
@@ -1418,9 +1481,21 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 continue;
             }
 
-            boolean isTsdb = backingIndex.getIndexMode() == IndexMode.TIME_SERIES;
-            ByteSizeValue targetMergePolicyFloorSegment = isTsdb ? tsdbTargetMergePolicyFloorSegment : this.targetMergePolicyFloorSegment;
-            Integer targetMergePolicyFactor = isTsdb ? tsdbTargetMergePolicyFactor : this.targetMergePolicyFactor;
+            if (backingIndex.getIndexMode() == IndexMode.TIME_SERIES) {
+                // An idle check excludes the index for this run. Give due transitions priority so repeated
+                // checks cannot block them indefinitely. The frozen transition does its own force merge.
+                if (delay.duration() > 0
+                    && ((Strings.hasText(defaultRepository) && pastFrozenAfter.get().contains(index))
+                        || hasPendingDownsampling(project, dataStream, backingIndex))) {
+                    continue;
+                }
+                affectedIndices.add(index);
+                executeTimeSeriesTailMerge(project.id(), backingIndex, delay);
+                continue;
+            }
+
+            ByteSizeValue targetMergePolicyFloorSegment = this.targetMergePolicyFloorSegment;
+            Integer targetMergePolicyFactor = this.targetMergePolicyFactor;
 
             ByteSizeValue configuredFloorSegmentMerge = MergePolicyConfig.INDEX_MERGE_POLICY_FLOOR_SEGMENT_SETTING.get(
                 backingIndex.getSettings()
@@ -1445,7 +1520,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                         index,
                         errorStore,
                         Strings.format(
-                            "Data stream lifecycle encountered an error trying to to update settings [%s] for index [%s]",
+                            "Data stream lifecycle encountered an error trying to update settings [%s] for index [%s]",
                             updateMergePolicySettingsRequest.settings().keySet(),
                             indexName
                         ),
@@ -1471,11 +1546,111 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                         ),
                         signallingErrorRetryInterval
                     ),
-                    (req, reqListener) -> forceMergeIndex(project.id(), forceMergeRequest, reqListener)
+                    (req, reqListener) -> forceMergeIndex(project.id(), index, forceMergeRequest, reqListener)
                 );
             }
         }
         return affectedIndices;
+    }
+
+    /**
+     * Publish the idle policy and request the initial merge on separate polls. Deduplicate each step
+     * together with its idle check, since a backfill can start between polls.
+     */
+    private void executeTimeSeriesTailMerge(ProjectId projectId, IndexMetadata metadata, TimeValue delay) {
+        Index index = metadata.getIndex();
+        var target = new TailMergeSettings(tsdbTargetMergePolicyFactor, tsdbTargetMergePolicyFloorSegment);
+        String taskName = "dlm-tail-merge-" + index;
+        Consumer<ActionListener<Void>> step;
+        if (target.equals(TailMergeSettings.from(metadata))) {
+            step = listener -> forceMergeIndex(projectId, index, new ForceMergeRequest(index.getName()), listener);
+        } else {
+            // Preserve the indexing policy even at zero delay, in case the delay is re-enabled later.
+            step = listener -> forceMergeClusterStateUpdateTaskQueue.submitTask(
+                taskName,
+                new UpdateForceMergeMetadataTask(listener, projectId, index, target::asMap),
+                null
+            );
+        }
+        clusterStateChangesDeduplicator.executeOnce(
+            Tuple.tuple(projectId, taskName),
+            new ErrorRecordingActionListener(
+                taskName,
+                projectId,
+                index,
+                errorStore,
+                Strings.format("Data stream lifecycle failed to tail merge time series index [%s]", index),
+                signallingErrorRetryInterval
+            ),
+            (req, listener) -> ActionListener.run(listener, l -> executeWhenWriteIdle(projectId, index, delay, step, l))
+        );
+    }
+
+    private boolean hasPendingDownsampling(ProjectMetadata project, DataStream dataStream, IndexMetadata backingIndex) {
+        var rounds = dataStream.getDownsamplingRoundsFor(backingIndex.getIndex(), project::index, nowSupplier);
+        if (rounds.isEmpty()) {
+            return false;
+        }
+        // Rounds are matched by age even after completion. As in waitForInProgressOrTriggerDownsampling,
+        // the backing index may itself be the result of the latest matching round.
+        String target = DownsampleConfig.generateDownsampleIndexName(
+            DOWNSAMPLED_INDEX_PREFIX,
+            backingIndex,
+            rounds.getLast().fixedInterval()
+        );
+        return backingIndex.getIndex().getName().equals(target) == false;
+    }
+
+    private void executeWhenWriteIdle(
+        ProjectId projectId,
+        Index index,
+        TimeValue delay,
+        Consumer<ActionListener<Void>> step,
+        ActionListener<Void> listener
+    ) {
+        if (delay.duration() == 0) {
+            step.accept(listener);
+            return;
+        }
+        // Write idle time is shard metadata, so no common stats are needed.
+        var request = new IndicesStatsRequest().clear().indices(index.getName());
+        ActionListener<IndicesStatsResponse> statsListener = listener.delegateFailureAndWrap((delegate, response) -> {
+            var state = clusterService.state();
+            var project = state.metadata().projects().get(projectId);
+            var metadata = project == null ? null : project.index(index);
+            if (state.nodes().isLocalNodeElectedMaster() == false
+                || metadata == null
+                || isLifecycleSkipped(project, index)
+                || isForceMergeComplete(metadata)) {
+                delegate.onResponse(null);
+            } else if (allPrimariesIdle(metadata, response.getShards(), delay) == false) {
+                logger.trace("Deferring tail merge of [{}] until all primaries have been idle for [{}]", index, delay);
+                delegate.onResponse(null);
+            } else {
+                step.accept(delegate);
+            }
+        });
+        // Restore the lifecycle context before the next step uses its own project client.
+        client.projectClient(projectId)
+            .admin()
+            .indices()
+            .stats(request, ContextPreservingActionListener.wrapPreservingContext(statsListener, threadPool.getThreadContext()));
+    }
+
+    // Use the primary for each shard so unavailable or recently started replicas do not delay the index.
+    static boolean allPrimariesIdle(IndexMetadata metadata, ShardStats[] shards, TimeValue delay) {
+        // During relocation we may see incomplete or duplicate shard results. Require evidence for each shard ID.
+        BitSet primaries = new BitSet(metadata.getNumberOfShards());
+        for (ShardStats shard : shards) {
+            var routing = shard.getShardRouting();
+            if (routing.primary() && routing.active() && routing.index().equals(metadata.getIndex())) {
+                if (TimeValue.timeValueMillis(shard.getWriteIdleTime()).compareTo(delay) < 0) {
+                    return false;
+                }
+                primaries.set(routing.id());
+            }
+        }
+        return primaries.nextClearBit(0) == metadata.getNumberOfShards();
     }
 
     private void rolloverDataStream(
@@ -1799,7 +1974,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
      * metadata in the cluster state indicating when the force merge has completed. The listener is notified after the cluster state
      * update has been made, or when the forcemerge fails or the write of the to the cluster state fails.
      */
-    private void forceMergeIndex(ProjectId projectId, ForceMergeRequest forceMergeRequest, ActionListener<Void> listener) {
+    private void forceMergeIndex(ProjectId projectId, Index index, ForceMergeRequest forceMergeRequest, ActionListener<Void> listener) {
         assert forceMergeRequest.indices() != null && forceMergeRequest.indices().length == 1
             : "Data stream lifecycle force merges one index at a time";
         final String targetIndex = forceMergeRequest.indices()[0];
@@ -1825,7 +2000,8 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                     onFailure(new ElasticsearchException(message));
                 } else {
                     logger.info("Data stream lifecycle successfully force merged index [{}]", targetIndex);
-                    setForceMergeCompletedTimestamp(projectId, targetIndex, listener);
+                    // The timestamp records request success. Lucene may still be running the selected merges.
+                    setForceMergeCompletedTimestamp(projectId, index, listener);
                 }
             }
 
@@ -1841,10 +2017,10 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
      * "data_stream_lifecycle" to value. The method returns immediately, but the update happens asynchronously and listener is notified on
      * success or failure.
      */
-    private void setForceMergeCompletedTimestamp(ProjectId projectId, String targetIndex, ActionListener<Void> listener) {
+    private void setForceMergeCompletedTimestamp(ProjectId projectId, Index targetIndex, ActionListener<Void> listener) {
         forceMergeClusterStateUpdateTaskQueue.submitTask(
             Strings.format("Adding force merge complete marker to cluster state for [%s]", targetIndex),
-            new UpdateForceMergeCompleteTask(listener, projectId, targetIndex, threadPool),
+            UpdateForceMergeMetadataTask.completion(listener, projectId, targetIndex, threadPool),
             null
         );
     }
@@ -1983,38 +2159,46 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         this.nowSupplier = nowSupplier;
     }
 
-    /**
-     * This is a ClusterStateTaskListener that writes the force_merge_completed_timestamp into the cluster state. It is meant to run in
-     * STATE_UPDATE_TASK_EXECUTOR. Public for testing.
-     */
-    public static class UpdateForceMergeCompleteTask implements ClusterStateTaskListener {
-        private final ActionListener<Void> listener;
-        private final ProjectId projectId;
-        private final String targetIndex;
-        private final ThreadPool threadPool;
-
-        public UpdateForceMergeCompleteTask(ActionListener<Void> listener, ProjectId projectId, String targetIndex, ThreadPool threadPool) {
-            this.listener = listener;
-            this.projectId = projectId;
-            this.targetIndex = targetIndex;
-            this.threadPool = threadPool;
+    /** Publish the idle policy or the initial merge milestone without replacing other lifecycle metadata. */
+    public record UpdateForceMergeMetadataTask(
+        ActionListener<Void> listener,
+        ProjectId projectId,
+        Index targetIndex,
+        Supplier<Map<String, String>> updates
+    ) implements ClusterStateTaskListener {
+        /** Capture the time when the update executes, not when it is enqueued. */
+        public static UpdateForceMergeMetadataTask completion(
+            ActionListener<Void> listener,
+            ProjectId projectId,
+            Index index,
+            ThreadPool threadPool
+        ) {
+            return new UpdateForceMergeMetadataTask(
+                listener,
+                projectId,
+                index,
+                () -> Map.of(FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY, Long.toString(threadPool.absoluteTimeInMillis()))
+            );
         }
 
-        public ClusterState execute(ClusterState currentState) throws Exception {
-            logger.debug("Updating cluster state with force merge complete marker for {}", targetIndex);
-            final var currentProject = currentState.metadata().getProject(projectId);
-            IndexMetadata indexMetadata = currentProject.index(targetIndex);
+        /** A delayed response must not modify a replacement index or overwrite a previous completion. */
+        public ClusterState execute(ClusterState currentState) {
+            final var currentProject = currentState.metadata().projects().get(projectId);
+            IndexMetadata indexMetadata = currentProject == null ? null : currentProject.index(targetIndex);
+            if (indexMetadata == null || isForceMergeComplete(indexMetadata) || isLifecycleSkipped(currentProject, targetIndex)) {
+                return currentState;
+            }
             Map<String, String> customMetadata = indexMetadata.getCustomData(LIFECYCLE_CUSTOM_INDEX_METADATA_KEY);
             Map<String, String> newCustomMetadata = new HashMap<>();
             if (customMetadata != null) {
                 newCustomMetadata.putAll(customMetadata);
             }
-            newCustomMetadata.put(FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY, Long.toString(threadPool.absoluteTimeInMillis()));
-            IndexMetadata updatededIndexMetadata = new IndexMetadata.Builder(indexMetadata).putCustom(
+            newCustomMetadata.putAll(updates.get());
+            IndexMetadata updatedIndexMetadata = new IndexMetadata.Builder(indexMetadata).putCustom(
                 LIFECYCLE_CUSTOM_INDEX_METADATA_KEY,
                 newCustomMetadata
             ).build();
-            final var updatedProject = ProjectMetadata.builder(currentProject).put(updatededIndexMetadata, true);
+            final var updatedProject = ProjectMetadata.builder(currentProject).put(updatedIndexMetadata, true);
             return ClusterState.builder(currentState).putProjectMetadata(updatedProject).build();
         }
 

@@ -42,6 +42,19 @@ $$$cluster-lifecycle-default-rollover$$$
     * or the index reaches a certain age which depends on the retention time of your data stream,
     * **and** has at least one document.
 
+$$$data-streams-lifecycle-tail-merge-time-series-delay-after-last-write$$$
+
+`data_streams.lifecycle.tail_merge.time_series_delay_after_last_write` {applies_to}`stack: ga 9.7`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [time unit value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) How long a time series backing index must go without writes before data stream lifecycle starts [tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works). Defaults to `10m`. Set to `0` to disable the delay.
+
+    After rollover and once `index.time_series.end_time` has passed, data stream lifecycle checks that every primary shard has been idle for the configured delay before configuring tail merging and again before requesting the first merge. Time spent idle before `end_time` counts toward the delay. Reopening a shard restarts its idle time.
+
+    After the first tail merge, each shard handles late writes independently. A shard that receives new writes uses its normal merge policy again. Once the shard has been idle for the configured delay, it checks for more tail merges without waiting for another lifecycle poll. A recovered shard also checks once after the delay, even if it hasn't received new writes since recovery.
+
+    Setting the delay to `0` makes the tail merge policy apply even during writes. You can restore the delay without changing the index's normal merge policy. The delay doesn't cancel merges already selected or postpone retention, downsampling, or frozen tier transitions.
+
+    If data stream lifecycle already completed tail merging before you upgraded to 9.7, the backing index keeps its existing merge settings. The delay doesn't apply to subsequent writes to that index.
+
 $$$data-streams-lifecycle-target-merge-factor$$$
 
 `data_streams.lifecycle.target.merge.policy.merge_factor`
@@ -52,7 +65,9 @@ $$$data-streams-lifecycle-target-merge-factor$$$
 $$$data-streams-lifecycle-time-series-target-merge-factor$$$
 
 `data_streams.lifecycle.target.merge.policy.time_series_merge_factor` {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), integer) Data stream lifecycle implements [tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) by updating the Lucene merge policy factor for the target **time series** backing index. The merge factor is both the number of segments that should be merged together, and the maximum number of segments that we expect to find on a given tier. This setting controls which value [data stream lifecycle](docs-content://manage-data/lifecycle/data-stream.md) configures on the target index. It defaults to `8`. The value will be visible under the `index.merge.policy.merge_factor` index setting on the target index.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), integer) The merge factor for [tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) **time series** backing indices. The merge factor controls how many segments to merge together and how many segments to keep on a given tier. Defaults to `8`.
+
+    {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` Data stream lifecycle applies this value to a separate tail merge policy. It leaves `index.merge.policy.merge_factor` unchanged.
 
 $$$data-streams-lifecycle-target-floor-segment$$$
 
@@ -64,7 +79,9 @@ $$$data-streams-lifecycle-target-floor-segment$$$
 $$$data-streams-lifecycle-time-series-target-floor-segment$$$
 
 `data_streams.lifecycle.target.merge.policy.time_series_floor_segment` {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Data stream lifecycle implements [tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) by updating the Lucene merge policy floor segment for the target **time series** backing index. This floor segment size is a way to prevent indices from having a long tail of very small segments. This setting controls which value [data stream lifecycle](docs-content://manage-data/lifecycle/data-stream.md) configures on the target index. It defaults to `512MB`.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The floor segment size for [tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) **time series** backing indices. This helps prevent a long tail of very small segments. Defaults to `512MB`.
+
+    {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` The minimum value is `1b`. Data stream lifecycle applies this value to a separate tail merge policy. It leaves `index.merge.policy.floor_segment` unchanged.
 
 $$$data-streams-lifecycle-signalling-error-retry-interval$$$
 

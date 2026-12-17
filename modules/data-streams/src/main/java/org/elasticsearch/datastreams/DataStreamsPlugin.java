@@ -28,6 +28,7 @@ import org.elasticsearch.action.datastreams.lifecycle.GetDataStreamLifecycleActi
 import org.elasticsearch.action.datastreams.lifecycle.PutDataStreamLifecycleAction;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -86,7 +87,10 @@ import org.elasticsearch.datastreams.rest.RestUpdateDataStreamSettingsAction;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.health.HealthIndicatorService;
 import org.elasticsearch.index.ES95CodecClusterSettingProvider;
+import org.elasticsearch.index.IndexModule;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettingProvider;
+import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.node.PluginComponentBinding;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
@@ -231,6 +235,9 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
         pluginSettings.add(TransportPastTimeSeriesIndexCreationAction.PAST_TSDB_INDEX_INTERVAL);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING);
+        if (DiscoveryNode.isStateless(settings) == false) {
+            pluginSettings.add(DataStreamLifecycleService.TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE);
+        }
         return pluginSettings;
     }
 
@@ -275,6 +282,18 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
         components.add(dataStreamLifecycleErrorsPublisher.get());
         components.add(new PluginComponentBinding<>(FrozenTransitionInfoProvider.class, frozenTransitionInfoProvider));
         return components;
+    }
+
+    @Override
+    public void onIndexModule(IndexModule indexModule) {
+        if (indexModule.indexSettings().getMode().isTsdb()) {
+            indexModule.addIndexEventListener(new IndexEventListener() {
+                @Override
+                public void afterIndexCreated(IndexService indexService) {
+                    dataLifecycleInitialisationService.get().watchTailMergeSettings(indexService);
+                }
+            });
+        }
     }
 
     @Override

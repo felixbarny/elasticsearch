@@ -101,6 +101,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.backingIndexEqualTo;
@@ -108,8 +109,10 @@ import static org.elasticsearch.cluster.metadata.IndexMetadata.APIBlock.READ_ONL
 import static org.elasticsearch.cluster.metadata.MetadataIndexTemplateService.DEFAULT_TIMESTAMP_FIELD;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TARGET_FACTOR_SETTING;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TARGET_FLOOR_SEGMENT_SETTING;
+import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.ONE_HUNDRED_MB;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.TARGET_MERGE_FACTOR_VALUE;
+import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleServiceIT.TestSystemDataStreamPlugin.SYSTEM_DATA_STREAM_NAME;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleServiceIT.TestSystemDataStreamPlugin.SYSTEM_DATA_STREAM_RETENTION_DAYS;
 import static org.elasticsearch.datastreams.lifecycle.health.DataStreamLifecycleHealthIndicatorService.STAGNATING_BACKING_INDICES_DIAGNOSIS_DEF;
@@ -803,6 +806,105 @@ public class DataStreamLifecycleServiceIT extends ESIntegTestCase {
                 // index would be deleted if the test is successful
             }
         }
+    }
+
+    /** Advancing the lifecycle clock past end_time must not make a recent backfill look idle. */
+    public void testTimeSeriesTailMergeAfterLateWrite() throws Exception {
+        disableDataStreamLifecycle();
+        updateClusterSettings(
+            Settings.builder().put(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING.getKey(), 2)
+        );
+        String stream = "metrics-late";
+        putComposableIndexTemplate(
+            "metrics-late-template",
+            """
+                {"properties":{"host":{"type":"keyword","time_series_dimension":true}}}
+                """,
+            List.of(stream + "*"),
+            indexSettings(1, 0).put("index.mode", "time_series").put("index.merge.policy.merge_factor", 20).build(),
+            null,
+            DataStreamLifecycle.Template.DATA_DEFAULT,
+            false
+        );
+        client().execute(
+            CreateDataStreamAction.INSTANCE,
+            new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, stream)
+        ).get();
+        String firstIndex = indicesAdmin().rolloverIndex(new RolloverRequest(stream, null)).actionGet().getOldIndex();
+        var clock = Clock.systemUTC();
+        var lateWrite = new IndexRequest(stream).opType(DocWriteRequest.OpType.CREATE)
+            .source(DEFAULT_TIMESTAMP_FIELD, clock.millis() - TimeValue.timeValueMinutes(10).millis(), "host", "one");
+        assertEquals(firstIndex, client().index(lateWrite).actionGet().getIndex());
+
+        var service = internalCluster().getCurrentMasterNodeInstance(DataStreamLifecycleService.class);
+        var clusterService = internalCluster().getCurrentMasterNodeInstance(ClusterService.class);
+        var factor = MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING;
+        Supplier<IndexMetadata> metadata = () -> clusterService.state()
+            .metadata()
+            .getProject(Metadata.DEFAULT_PROJECT_ID)
+            .index(firstIndex);
+        service.setNowSupplier(() -> clock.millis() + TimeValue.timeValueDays(1).millis());
+        try {
+            service.run(clusterService.state());
+            assertBusy(() -> assertEquals(0, service.clusterStateChangesDeduplicator.size()));
+            assertTrue(service.getErrorStore().getAllIndices(Metadata.DEFAULT_PROJECT_ID).isEmpty());
+            assertNull(TailMergeSettings.from(metadata.get()));
+
+            // Keep the delay positive so both lifecycle steps exercise the real primary stats check.
+            updateClusterSettings(Settings.builder().put(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.getKey(), "1ms"));
+            assertBusy(() -> assertTrue(indicesAdmin().prepareStats(firstIndex).clear().get().getAt(0).getWriteIdleTime() >= 1));
+            service.run(clusterService.state());
+            assertBusy(() -> assertEquals(0, service.clusterStateChangesDeduplicator.size()));
+            assertEquals(2, TailMergeSettings.from(metadata.get()).factor());
+            assertEquals(20, factor.get(metadata.get().getSettings()).intValue());
+
+            // Benchbuilder reads the initial request's completion timestamp from cluster state or lifecycle explain.
+            // Publishing the policy alone must not set it, and subsequent backfills must not change it.
+            Supplier<Map<String, String>> lifecycle = () -> metadata.get()
+                .getCustomData(DataStreamsPlugin.LIFECYCLE_CUSTOM_INDEX_METADATA_KEY);
+            assertNull(lifecycle.get().get(FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY));
+            service.run(clusterService.state());
+            assertBusy(() -> assertNotNull(lifecycle.get().get(FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY)));
+            var completed = lifecycle.get();
+
+            // The backfill should produce separate segments under the original policy. With no further writes
+            // or DLM runs, only the local idle check can select these segments for merging.
+            updateClusterSettings(Settings.builder().putNull(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.getKey()));
+            for (int i = 0; i < 2; i++) {
+                var backfill = new IndexRequest(stream).opType(DocWriteRequest.OpType.CREATE)
+                    .source(DEFAULT_TIMESTAMP_FIELD, clock.millis() - TimeValue.timeValueMinutes(10).millis(), "host", "backfill-" + i);
+                assertEquals(firstIndex, client().index(backfill).actionGet().getIndex());
+                indicesAdmin().refresh(new RefreshRequest(firstIndex)).actionGet();
+            }
+            assertEquals(3, primarySegmentCount(firstIndex));
+            long before = primaryMergeCount(firstIndex);
+            updateClusterSettings(Settings.builder().put(TSDB_TAIL_MERGE_DELAY_AFTER_LAST_WRITE.getKey(), "1ms"));
+            // Do not refresh while waiting for the first merge: refresh itself can cause merge selection.
+            assertBusy(() -> assertTrue(primaryMergeCount(firstIndex) > before), 30, TimeUnit.SECONDS);
+            assertBusy(() -> {
+                indicesAdmin().refresh(new RefreshRequest(firstIndex)).actionGet();
+                assertEquals(1, primarySegmentCount(firstIndex));
+            }, 30, TimeUnit.SECONDS);
+            assertEquals(completed, lifecycle.get());
+            var explain = client().execute(
+                ExplainDataStreamLifecycleAction.INSTANCE,
+                new ExplainDataStreamLifecycleAction.Request(TEST_REQUEST_TIMEOUT, new String[] { firstIndex })
+            ).actionGet();
+            assertEquals(
+                Long.valueOf(completed.get(FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY)),
+                explain.getIndices().getFirst().getTailMergeDate()
+            );
+        } finally {
+            service.setNowSupplier(clock::millis);
+        }
+    }
+
+    private static long primarySegmentCount(String index) {
+        return indicesAdmin().prepareStats(index).clear().setSegments(true).get().getPrimaries().getSegments().getCount();
+    }
+
+    private static long primaryMergeCount(String index) {
+        return indicesAdmin().prepareStats(index).clear().setMerge(true).get().getPrimaries().getMerge().getTotal();
     }
 
     public void testDataLifecycleServiceConfiguresTheMergePolicy() throws Exception {

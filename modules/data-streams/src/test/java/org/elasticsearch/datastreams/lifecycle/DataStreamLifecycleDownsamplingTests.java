@@ -10,6 +10,7 @@
 package org.elasticsearch.datastreams.lifecycle;
 
 import org.elasticsearch.action.admin.indices.readonly.AddIndexBlockRequest;
+import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.datastreams.lifecycle.ErrorEntry;
 import org.elasticsearch.action.downsample.DownsampleAction;
 import org.elasticsearch.action.downsample.DownsampleConfig;
@@ -251,13 +252,12 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
             builder,
             dataStreamName,
             numBackingIndices,
-            settings(IndexVersion.current()).put(MergePolicyConfig.INDEX_MERGE_POLICY_FLOOR_SEGMENT_SETTING.getKey(), ONE_HUNDRED_MB)
-                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), TARGET_MERGE_FACTOR_VALUE)
-                .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
-                .put("index.routing_path", "@timestamp"),
+            settings(IndexVersion.current()).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
+                .put("index.routing_path", "@timestamp")
+                .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), now - 20000L)
+                .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), now - 10000L),
             DataStreamLifecycle.dataLifecycleBuilder()
                 .downsamplingRounds(List.of(new DownsamplingRound(TimeValue.timeValueMillis(0), new DateHistogramInterval("5m"))))
-                .dataRetention(TimeValue.MAX_VALUE)
                 .build(),
             now
         );
@@ -296,12 +296,12 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
         state = ClusterState.builder(state).putProjectMetadata(newProject).nodes(nodesBuilder).build();
         setState(clusterService, state);
 
-        final var projectState = clusterService.state().projectState(projectId);
-        Index firstGenIndex = projectState.metadata().index(firstGenIndexName).getIndex();
-        dataStreamLifecycleService.maybeExecuteDownsampling(projectState, dataStream, List.of(firstGenIndex), 0);
+        dataStreamLifecycleService.run(clusterService.state());
 
-        assertThat(clientSeenRequests.size(), is(0));
-        ErrorEntry error = dataStreamLifecycleService.getErrorStore().getError(projectId, firstGenIndex);
+        // A tail merge idle check on the source could clear the downsampling error even if no merge runs.
+        assertThat(clientSeenRequests.size(), is(1));
+        assertThat(clientSeenRequests.getFirst(), instanceOf(RolloverRequest.class));
+        ErrorEntry error = dataStreamLifecycleService.getErrorStore().getError(projectId, dataStream.getIndices().getFirst());
         assertThat(error, notNullValue());
         assertThat(error.error(), containsString("resource_already_exists_exception"));
     }

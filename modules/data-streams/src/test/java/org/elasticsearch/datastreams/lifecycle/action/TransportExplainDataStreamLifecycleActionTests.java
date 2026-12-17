@@ -209,10 +209,10 @@ public class TransportExplainDataStreamLifecycleActionTests extends ESTestCase {
         long forceMergeCompletedTimestamp = now - randomLongBetween(0, 1000);
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.absoluteTimeInMillis()).thenReturn(forceMergeCompletedTimestamp);
-        ClusterState updatedState = new DataStreamLifecycleService.UpdateForceMergeCompleteTask(
+        ClusterState updatedState = DataStreamLifecycleService.UpdateForceMergeMetadataTask.completion(
             ActionListener.noop(),
             projectId,
-            mergedIndex.getIndex().getName(),
+            mergedIndex.getIndex(),
             threadPool
         ).execute(initialState);
 
