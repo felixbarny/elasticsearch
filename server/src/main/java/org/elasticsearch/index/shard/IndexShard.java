@@ -2931,6 +2931,18 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         this.engineEventListener.delegates.add(onShardFailure);
     }
 
+    /** Revisit a previously tail-merged shard even if there are no further writes to trigger merge selection. */
+    public void maybeScheduleTailMerge() {
+        if (state == IndexShardState.STARTED && indexSettings.getTailMergePolicy() != null) {
+            tryWithEngineOrNull(engine -> {
+                if (engine != null) {
+                    engine.maybeScheduleTailMerge();
+                }
+                return null;
+            });
+        }
+    }
+
     /**
      * Called by {@link IndexingMemoryController} to check whether more than {@code inactiveTimeNS} has passed since the last
      * indexing operation, so we can flush the index.

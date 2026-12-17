@@ -47,6 +47,7 @@ import org.apache.lucene.util.InfoStream;
 import org.apache.lucene.util.LongsRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -169,6 +170,8 @@ public class InternalEngine extends Engine {
 
     private final ReentrantLock flushLock = new ReentrantLock();
     private final ReentrantLock optimizeLock = new ReentrantLock();
+    @Nullable
+    private final IdleAwareMergePolicy idleAwareMergePolicy;
 
     // A uid (in the form of BytesRef) to the version map
     // we use the hashed variant since we iterate over it and check removal and additions on existing keys
@@ -268,6 +271,10 @@ public class InternalEngine extends Engine {
     InternalEngine(EngineConfig engineConfig, int maxDocs, BiFunction<Long, Long, LocalCheckpointTracker> localCheckpointTrackerSupplier) {
         super(engineConfig);
         this.maxDocs = maxDocs;
+        var indexSettings = engineConfig.getIndexSettings();
+        this.idleAwareMergePolicy = indexSettings.getMode().isTsdb()
+            ? new IdleAwareMergePolicy(engineConfig.getMergePolicy(), indexSettings::getTailMergePolicy, () -> lastWriteNanos)
+            : null;
         if (engineConfig.getIndexSettings().useTimeSeriesSyntheticId()) {
             logger.info("using TSDB with synthetic id");
             useTsdbSyntheticId = true;
@@ -3365,6 +3372,35 @@ public class InternalEngine extends Engine {
     }
 
     @Override
+    public void maybeScheduleTailMerge() {
+        if (idleAwareMergePolicy == null || idleAwareMergePolicy.tryScheduleIdleCheck() == false) {
+            return;
+        }
+        engineConfig.getThreadPool().executor(ThreadPool.Names.FORCE_MERGE).execute(new AbstractRunnable() {
+            @Override
+            protected void doRun() throws IOException {
+                // Writes may have resumed while this task was queued. Like IndexShard.triggerPendingMerges,
+                // just ask Lucene to check for merges without forcing a flush or a particular segment count.
+                if (isClosed.get() == false && idleAwareMergePolicy.needsIdleCheck()) {
+                    forceMerge(false, ForceMergeRequest.Defaults.MAX_NUM_SEGMENTS, false, null);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (isClosed.get() == false) {
+                    logger.debug("Failed to check for idle merges on shard [{}]", shardId, e);
+                }
+            }
+
+            @Override
+            public void onAfter() {
+                idleAwareMergePolicy.finishIdleCheck();
+            }
+        });
+    }
+
+    @Override
     public void forceMerge(final boolean flush, int maxNumSegments, boolean onlyExpungeDeletes, final String forceMergeUUID)
         throws EngineException, IOException {
         if (onlyExpungeDeletes && maxNumSegments >= 0) {
@@ -3673,7 +3709,7 @@ public class InternalEngine extends Engine {
         iwc.setMergeScheduler(mergeScheduler.getMergeScheduler());
         // Give us the opportunity to upgrade old segments while performing
         // background merges
-        MergePolicy mergePolicy = config().getMergePolicy();
+        MergePolicy mergePolicy = idleAwareMergePolicy == null ? config().getMergePolicy() : idleAwareMergePolicy;
         // always configure soft-deletes field so an engine with soft-deletes disabled can open a Lucene index with soft-deletes.
         iwc.setSoftDeletesField(Lucene.SOFT_DELETES_FIELD);
         final var seqNoIndexOptions = engineConfig.getIndexSettings().seqNoIndexOptions();

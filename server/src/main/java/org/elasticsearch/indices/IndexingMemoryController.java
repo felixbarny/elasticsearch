@@ -369,7 +369,7 @@ public class IndexingMemoryController implements IndexingOperationListener, Clos
                             // cases (many unique terms). This logic is here only as a safety against thread
                             // starvation or too infrequent checking, to ensure we are still checking periodically,
                             // in proportion to bytes processed by indexing:
-                            runUnlocked();
+                            runUnlocked(false);
                         }
                     } finally {
                         runLock.unlock();
@@ -387,7 +387,7 @@ public class IndexingMemoryController implements IndexingOperationListener, Clos
         public boolean tryRun() {
             if (runLock.tryLock()) {
                 try {
-                    runUnlocked();
+                    runUnlocked(false);
                 } finally {
                     runLock.unlock();
                 }
@@ -404,13 +404,13 @@ public class IndexingMemoryController implements IndexingOperationListener, Clos
             writePendingIndexingBuffersAsync();
             runLock.lock();
             try {
-                runUnlocked();
+                runUnlocked(true);
             } finally {
                 runLock.unlock();
             }
         }
 
-        private void runUnlocked() {
+        private void runUnlocked(boolean scheduled) {
             assert runLock.isHeldByCurrentThread() : "ShardsIndicesStatusChecker#runUnlocked must always run under the run lock";
             // NOTE: even if we hit an errant exc here, our ThreadPool.scheduledWithFixedDelay will log the exception and re-invoke us
             // again, on schedule
@@ -423,6 +423,10 @@ public class IndexingMemoryController implements IndexingOperationListener, Clos
 
                 // Give shard a chance to transition to inactive so we can flush
                 checkIdle(shard, inactiveTime.nanos());
+                // Tail merges have a separate idle threshold. Only check on the timer, never on indexing threads.
+                if (scheduled) {
+                    shard.maybeScheduleTailMerge();
+                }
 
                 // How many bytes this shard is currently (async'd) moving from heap to disk:
                 long shardWritingBytes = getShardWritingBytes(shard);

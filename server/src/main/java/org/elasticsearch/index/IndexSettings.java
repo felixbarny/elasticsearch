@@ -30,6 +30,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Booleans;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.bloomfilter.SyntheticIdBloomFilterSettings;
@@ -1653,6 +1654,8 @@ public final class IndexSettings {
     private volatile ByteSizeValue flushAfterMergeThresholdSize;
     private final MergeSchedulerConfig mergeSchedulerConfig;
     private final MergePolicyConfig mergePolicyConfig;
+    @Nullable
+    private volatile TailMergePolicy tailMergePolicy;
     private final Supplier<IndexSortConfig> indexSortConfig;
     private final IndexScopedSettings scopedSettings;
     private long gcDeletesInMillis = DEFAULT_GC_DELETES.millis();
@@ -2563,6 +2566,34 @@ public final class IndexSettings {
      */
     public MergePolicy getMergePolicy(boolean isTimeBasedIndex) {
         return mergePolicyConfig.getMergePolicy(isTimeBasedIndex);
+    }
+
+    /**
+     * An optional policy for idle time series shards. Lucene can select merges with this policy even when
+     * automatic checks are disabled and the caller is responsible for explicitly triggering merge selection.
+     */
+    public record TailMergePolicy(MergePolicy policy, Supplier<TimeValue> delay, boolean automaticIdleChecksEnabled) {}
+
+    /**
+     * Build an independent policy from the current index settings, overriding only the two tail merge parameters.
+     * Never mutate the indexing policy: it is shared by all local shards, which may become idle at different times.
+     */
+    public void configureTailMerging(int factor, ByteSizeValue floor, Supplier<TimeValue> delay, boolean automaticIdleChecksEnabled) {
+        assert mode.isTsdb();
+        var config = new MergePolicyConfig(logger, this);
+        config.setMergeFactor(factor);
+        config.setFloorSegmentSetting(floor);
+        tailMergePolicy = new TailMergePolicy(config.getMergePolicy(true), delay, automaticIdleChecksEnabled);
+    }
+
+    /** Stop using the idle policy when the index is no longer eligible. */
+    public void clearTailMerging() {
+        tailMergePolicy = null;
+    }
+
+    @Nullable
+    public TailMergePolicy getTailMergePolicy() {
+        return tailMergePolicy;
     }
 
     public <T> T getValue(Setting<T> setting) {
