@@ -151,6 +151,7 @@ import org.elasticsearch.test.CorruptionUtils;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.FieldMaskingReader;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.store.MockFSDirectoryFactory;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -1672,6 +1673,7 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testShardStats() throws IOException {
 
         IndexShard shard = newStartedShard();
+        long writeIdleTime = randomLongBetween(1, Long.MAX_VALUE);
         ShardStats stats = new ShardStats(
             shard.routingEntry(),
             shard.shardPath(),
@@ -1680,7 +1682,8 @@ public class IndexShardTests extends IndexShardTestCase {
             shard.seqNoStats(),
             shard.getRetentionLeaseStats(),
             shard.isSearchIdle(),
-            shard.searchIdleTime()
+            shard.searchIdleTime(),
+            writeIdleTime
         );
         assertEquals(shard.shardPath().getRootDataPath().toString(), stats.getDataPath());
         assertEquals(shard.shardPath().getRootStatePath().toString(), stats.getStatePath());
@@ -1691,6 +1694,9 @@ public class IndexShardTests extends IndexShardTestCase {
         stats.writeTo(out);
         StreamInput in = out.bytes().streamInput();
         stats = new ShardStats(in);
+        assertEquals(writeIdleTime, stats.getWriteIdleTime());
+        var previousVersion = TransportVersionUtils.getPreviousVersion(ShardStats.SHARD_STATS_WRITE_IDLE_TIME);
+        assertEquals(0L, copyWriteable(stats, writableRegistry(), ShardStats::new, previousVersion).getWriteIdleTime());
 
         XContentBuilder builder = jsonBuilder();
         builder.startObject();

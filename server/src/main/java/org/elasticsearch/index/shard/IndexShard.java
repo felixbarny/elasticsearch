@@ -4824,6 +4824,16 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     }
 
     /**
+     * Returns the approximate time in milliseconds since the engine last received a write or was opened,
+     * whichever is more recent. An unavailable engine cannot be assumed idle.
+     */
+    public long writeIdleTime() {
+        return tryWithEngineOrNull(
+            engine -> engine == null ? 0L : Math.max(0L, TimeValue.nsecToMSec(System.nanoTime() - engine.getLastWriteNanos()))
+        );
+    }
+
+    /**
      * Returns the last timestamp the searcher was accessed. This is a relative timestamp in milliseconds.
      */
     final long getLastSearcherAccess() {

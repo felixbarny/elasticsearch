@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.admin.indices.stats;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -27,6 +28,8 @@ import java.util.Objects;
 
 public class ShardStats implements Writeable, ToXContentFragment {
 
+    public static final TransportVersion SHARD_STATS_WRITE_IDLE_TIME = TransportVersion.fromName("shard_stats_write_idle_time");
+
     private final ShardRouting shardRouting;
     private final CommonStats commonStats;
     @Nullable
@@ -43,6 +46,7 @@ public class ShardStats implements Writeable, ToXContentFragment {
     private final boolean isSearchIdle;
 
     private final long searchIdleTime;
+    private final long writeIdleTime;
 
     public ShardStats(StreamInput in) throws IOException {
         assert Transports.assertNotTransportThread("O(#shards) work must always fork to an appropriate executor");
@@ -56,6 +60,7 @@ public class ShardStats implements Writeable, ToXContentFragment {
         retentionLeaseStats = in.readOptionalWriteable(RetentionLeaseStats::new);
         isSearchIdle = in.readBoolean();
         searchIdleTime = in.readVLong();
+        writeIdleTime = in.getTransportVersion().supports(SHARD_STATS_WRITE_IDLE_TIME) ? in.readVLong() : 0L;
     }
 
     public ShardStats(
@@ -70,6 +75,34 @@ public class ShardStats implements Writeable, ToXContentFragment {
         boolean isSearchIdle,
         long searchIdleTime
     ) {
+        this(
+            shardRouting,
+            commonStats,
+            commitStats,
+            seqNoStats,
+            retentionLeaseStats,
+            dataPath,
+            statePath,
+            isCustomDataPath,
+            isSearchIdle,
+            searchIdleTime,
+            0L
+        );
+    }
+
+    public ShardStats(
+        ShardRouting shardRouting,
+        CommonStats commonStats,
+        CommitStats commitStats,
+        SeqNoStats seqNoStats,
+        RetentionLeaseStats retentionLeaseStats,
+        String dataPath,
+        String statePath,
+        boolean isCustomDataPath,
+        boolean isSearchIdle,
+        long searchIdleTime,
+        long writeIdleTime
+    ) {
         this.shardRouting = shardRouting;
         this.commonStats = commonStats;
         this.commitStats = commitStats;
@@ -80,6 +113,7 @@ public class ShardStats implements Writeable, ToXContentFragment {
         this.isCustomDataPath = isCustomDataPath;
         this.isSearchIdle = isSearchIdle;
         this.searchIdleTime = searchIdleTime;
+        this.writeIdleTime = writeIdleTime;
     }
 
     public ShardStats(
@@ -92,6 +126,20 @@ public class ShardStats implements Writeable, ToXContentFragment {
         boolean isSearchIdle,
         long searchIdleTime
     ) {
+        this(shardRouting, shardPath, commonStats, commitStats, seqNoStats, retentionLeaseStats, isSearchIdle, searchIdleTime, 0L);
+    }
+
+    public ShardStats(
+        final ShardRouting shardRouting,
+        final ShardPath shardPath,
+        final CommonStats commonStats,
+        final CommitStats commitStats,
+        final SeqNoStats seqNoStats,
+        final RetentionLeaseStats retentionLeaseStats,
+        boolean isSearchIdle,
+        long searchIdleTime,
+        long writeIdleTime
+    ) {
         this(
             shardRouting,
             commonStats,
@@ -102,7 +150,8 @@ public class ShardStats implements Writeable, ToXContentFragment {
             shardPath.getRootStatePath().toString(),
             shardPath.isCustomDataPath(),
             isSearchIdle,
-            searchIdleTime
+            searchIdleTime,
+            writeIdleTime
         );
     }
 
@@ -120,7 +169,8 @@ public class ShardStats implements Writeable, ToXContentFragment {
             && Objects.equals(seqNoStats, that.seqNoStats)
             && Objects.equals(retentionLeaseStats, that.retentionLeaseStats)
             && Objects.equals(isSearchIdle, that.isSearchIdle)
-            && Objects.equals(searchIdleTime, that.searchIdleTime);
+            && Objects.equals(searchIdleTime, that.searchIdleTime)
+            && writeIdleTime == that.writeIdleTime;
     }
 
     @Override
@@ -135,7 +185,8 @@ public class ShardStats implements Writeable, ToXContentFragment {
             seqNoStats,
             retentionLeaseStats,
             isSearchIdle,
-            searchIdleTime
+            searchIdleTime,
+            writeIdleTime
         );
     }
 
@@ -189,6 +240,14 @@ public class ShardStats implements Writeable, ToXContentFragment {
         return searchIdleTime;
     }
 
+    /**
+     * Milliseconds since the last write, measured on the shard's node. Treat missing information (e.g. from
+     * older nodes) as zero so that lifecycle maintenance requiring an idle shard waits for a fresh sample.
+     */
+    public long getWriteIdleTime() {
+        return writeIdleTime;
+    }
+
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         shardRouting.writeTo(out);
@@ -201,6 +260,9 @@ public class ShardStats implements Writeable, ToXContentFragment {
         out.writeOptionalWriteable(retentionLeaseStats);
         out.writeBoolean(isSearchIdle);
         out.writeVLong(searchIdleTime);
+        if (out.getTransportVersion().supports(SHARD_STATS_WRITE_IDLE_TIME)) {
+            out.writeVLong(writeIdleTime);
+        }
     }
 
     @Override

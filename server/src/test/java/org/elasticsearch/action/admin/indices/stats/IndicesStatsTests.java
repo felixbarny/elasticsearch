@@ -46,6 +46,19 @@ public class IndicesStatsTests extends ESSingleNodeTestCase {
         assertEquals(0, stats.getCount());
     }
 
+    /** A late write resets the idle duration even when the caller requests no common stats. */
+    public void testWriteIdleTime() throws Exception {
+        var shard = createIndex("test", indexSettings(1, 0).build()).getShard(0);
+        assertBusy(() -> assertTrue(shard.writeIdleTime() > 0));
+        long beforeWrite = System.nanoTime();
+        prepareIndex("test").setSource("foo", "bar").get();
+        assertBusy(() -> assertTrue(shard.writeIdleTime() > 0));
+        long idleBeforeStats = shard.writeIdleTime();
+        long idleMillis = indicesAdmin().prepareStats("test").clear().get().getAt(0).getWriteIdleTime();
+        assertTrue(idleMillis >= idleBeforeStats);
+        assertTrue(idleMillis <= TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beforeWrite));
+    }
+
     public void testSegmentStats() throws Exception {
         IndexModule.Type storeType = IndexModule.defaultStoreType(true);
         XContentBuilder mapping = XContentFactory.jsonBuilder()
